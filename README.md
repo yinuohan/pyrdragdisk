@@ -20,10 +20,9 @@ The package allows for the computation of:
 The core of this package is an implementation of the analytical model of 
 [Rigley & Wyatt (2020)](https://doi.org/10.1093/mnras/staa2029)
 which computes the distribution of dust in the debris disk.
-It then combines this disk model with particle [optical properties](https://github.com/rigilkent/astrodust_optprops) 
+It then combines this disk model with particle [optical properties](https://github.com/rigilkent/astromiedust)
 to simulate the disk thermal emission.
-Astrophysical scenes of the disk for arbitrary viewing geometries are computed using the
-[`rave` package](https://github.com/yinuohan/Rave).
+Images of the disk for arbitrary viewing geometries are made by Monte Carlo sampling.
 
 ## Usage
 
@@ -49,17 +48,30 @@ disk.calculate_surface_brightness(wav=23.0, prtl=prtl)
 
 ## Installation
 
-This package requires the `astrodust_optprops` package which is currently only available on GitHub. Install dependencies first:
+`astromiedust` (formerly `astrodust_optprops`) provides the particle optical
+properties that `pyrdragdisk` takes as input, and is needed to run the examples
+and tests. It is distributed through GitHub only, so it is not listed in the
+package dependencies; install it before using `pyrdragdisk`:
 
 ```bash
-# Install optprops dependency
-git clone https://github.com/rigilkent/astrodust_optprops.git
-cd optprops
-pip install .
+# Install the optical-properties dependency
+git clone https://github.com/rigilkent/astromiedust.git
+cd astromiedust
+python -m pip install .
+cd ..
 
 # Install pyrdragdisk
 git clone https://github.com/rigilkent/pyrdragdisk.git
 cd pyrdragdisk
-pip install .
+python -m pip install .
 ```
 
+For development from existing local checkouts, activate your virtual environment
+and install both packages in editable mode. For example, from `Projects/pyrdragdisk`:
+
+```bash
+python -m pip install -e ../astromiedust -e .
+```
+
+Both imports then use the local source files, so code edits take effect without
+reinstalling the packages.

@@ -14,7 +14,14 @@ dependencies = [
     "scipy",
     "matplotlib",
     "astropy",
+    "numba",
+    "mkdocs"
+]
+
+[project.optional-dependencies]
+# Test dependencies (rave is only used to check the numba ring-image code against it)
+test = [
+    "pytest",
     "rave",
     "PyQt5", # this is necessary for rave to work. Seems to be missing in rave dependencies.
-    "mkdocs"
 ]

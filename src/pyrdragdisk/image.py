@@ -1,7 +1,7 @@
 import numpy as np
 import scipy.ndimage
-import rave
 import copy
+import warnings
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 from matplotlib.patches import Circle, Rectangle
@@ -10,6 +10,8 @@ from astropy.nddata import block_reduce
 from scipy.stats import binned_statistic
 from dataclasses import dataclass
 from typing import Optional
+from .disk_render import render_annuli, max_visible_radius
+from .warnings import PyrDragDiskWarning
 
 
 @dataclass
@@ -92,26 +94,48 @@ class Image:
     def from_disk_surface_brightness_profile(cls, S_r: u.Quantity, r_au: np.ndarray, 
                                           dist_pc: float, scale_height: float,
                                           inclination: float = 0, position_angle: float = 0,
-                                          resolution: int = 200, rave_points_per_pixel=10,
+                                          resolution: int = 200, n_points_per_pixel: float = 10,
                                           pixel_scale: u.Quantity | None = None,
-                                          fov: u.Quantity | None = None) -> 'Image':
-        """Create an image from a radial surface brightness profile using RAVE.
+                                          fov: u.Quantity | None = None,
+                                          seed: int | None = None,
+                                          rave_points_per_pixel: float | None = None) -> 'Image':
+        """Create an image from a radial surface brightness profile by Monte Carlo
+        sampling of thin annuli with Gaussian vertical structure (see `disk_render`).
+
+        The image is centred on the star. The disk's major axis is first placed along
+        the x axis and then rotated to `position_angle`. Pixels are square.
 
         Args:
-            S_r (Quantity): Surface brightness profile with units (e.g., Jy/sr)
-            r_au (np.ndarray): Radial coordinates (au)
+            S_r (Quantity): Face-on surface brightness profile with units (e.g., Jy/sr).
+                If no value is positive, a blank image is returned with a warning.
+            r_au (np.ndarray): Radial coordinates of S_r (au). The profile is taken as
+                zero inside r_au[0] and beyond the largest radius with S_r > 0.
             dist_pc (float): Distance to star (parsec)
-            scale_height (float): Disk vertical scale height relative to radius
-            inclination (float): Disk inclination (degrees)
+            scale_height (float): Standard deviation of the vertical Gaussian,
+                relative to radius (h/r)
+            inclination (float): Disk inclination (degrees; 0 = face-on, 90 = edge-on)
             position_angle (float): Position angle E of N (degrees)
-            resolution (int): Image size in pixels (ignored if fov is provided)
+            resolution (int): Image size in pixels. Ignored if `fov` is provided.
+                If `pixel_scale` is not given, it is set so that r_au.max() lies at the
+                image edge.
+            n_points_per_pixel (float): Monte Carlo points per pixel for a face-on view;
+                image noise scales as 1/sqrt of this.
             pixel_scale (Quantity, optional): Pixel scale with unit either arcsec or au (per pixel).
             fov (Quantity, optional): Desired total field of view (width = height) in arcsec or au.
-            r_mask_au (float): Radius to mask in center (au)
+                Requires `pixel_scale`; the image size is fov / pixel_scale, rounded, and increased
+                by one if odd.
+            seed (int, optional): Random seed for the Monte Carlo sampling. If None,
+                drawn from NumPy's global generator (so `np.random.seed` works).
+            rave_points_per_pixel (float, optional): Deprecated alias of `n_points_per_pixel`.
 
         Returns:
-            Image: New image instance
+            Image: New image instance, with `extent` in arcsec
         """
+        if rave_points_per_pixel is not None:
+            warnings.warn("rave_points_per_pixel is deprecated; use n_points_per_pixel",
+                          DeprecationWarning, stacklevel=2)
+            n_points_per_pixel = rave_points_per_pixel
+
         # --- Early validation and conversion to au ---
         pxs_au = None    # au per pixel (float)
         fov_au = None   # total FOV in au (float)
@@ -158,44 +182,54 @@ class Image:
         img.inclination = inclination
         img.position_angle = position_angle
 
-        # Generate RAVE binning
+        # Image spans dim pixels in total, centred on the star
+        extent_arcsec = (dim / 2) * (pxs_au / dist_pc)
+        img.extent = [-extent_arcsec, extent_arcsec, -extent_arcsec, extent_arcsec]
+
+        # A profile without positive flux (e.g. a fully depleted disk) gives a blank image
         has_model_flux = S_r.value > 0
-        n_rbin_rave = int(np.ceil(r_au[has_model_flux].max() / pxs_au))
-        if n_rbin_rave < 1:
-            raise ValueError(f"Number of RAVE bins must be > 1 (current: {n_rbin_rave}); "
+        if not has_model_flux.any():
+            warnings.warn("Surface brightness profile has no positive values; returning a blank image.",
+                          PyrDragDiskWarning, stacklevel=2)
+            img.data = np.zeros((dim, dim)) * S_r.unit
+            return img
+
+        # Generate radial binning; rings that cannot reach the image are not rendered
+        n_rbin = int(np.ceil(r_au[has_model_flux].max() / pxs_au))
+        r_visible = max_visible_radius(dim, inclination, scale_height)
+        if np.isfinite(r_visible):
+            n_rbin = min(n_rbin, int(np.ceil(r_visible)))
+        if n_rbin < 1:
+            raise ValueError(f"Number of radial bins must be >= 1 (current: {n_rbin}); "
                              f"decrease pixel_scale.")
-        elif n_rbin_rave > 2000:
-            raise ValueError(f"Number of RAVE bins must be < 2000 (current: {n_rbin_rave}); "
+        elif n_rbin > 2000:
+            raise ValueError(f"Number of radial bins must be < 2000 (current: {n_rbin}); "
                              f"increase pixel_scale.")
-        elif n_rbin_rave > 500:
-            print(f"Warning: Number of RAVE bins is quite large ({n_rbin_rave}); "
+        elif n_rbin > 500:
+            print(f"Warning: Number of radial bins is quite large ({n_rbin}); "
                   f"this may lead to long computation times. Consider increasing pixel_scale.")
-        r_pix_bounds = np.arange(0, n_rbin_rave+1)
+        r_pix_bounds = np.arange(0, n_rbin+1)
         r_pix_mids = (r_pix_bounds[1:] + r_pix_bounds[:-1]) / 2
         r_pix_mids_au = r_pix_mids * pxs_au
-        extent_arcsec = (dim / 2 + .5) * (pxs_au / dist_pc)
 
-        # Interpolate surface brightness onto RAVE bins (strip units for RAVE)
+        # Interpolate surface brightness onto the radial bins (strip units)
         S_pix = np.zeros_like(r_pix_mids_au)
         valid_radii = r_pix_mids_au >= r_au[0]
         S_pix[valid_radii] = np.interp(r_pix_mids_au[valid_radii], r_au, S_r.value)
 
-        # Generate RAVE image
-        rave_img = rave.MakeImage(
-            r_bounds_make=r_pix_bounds,
-            weights_make=S_pix,
-            heights_make=scale_height * r_pix_mids,
-            inclination_make=inclination,
+        # Generate image
+        ring_image = render_annuli(
+            r_bounds=r_pix_bounds,
+            weights=S_pix,
+            heights=scale_height * r_pix_mids,
+            inclination=inclination,
             dim=dim,
-            n_points_per_pixel=rave_points_per_pixel,
-            kernel=None,
-            rapid=False,
-            verbose=False
+            n_points_per_pixel=n_points_per_pixel,
+            seed=seed,
         )
 
         # Store data with units preserved
-        img.data = rave_img.image * S_r.unit
-        img.extent = [-extent_arcsec, extent_arcsec, -extent_arcsec, extent_arcsec]
+        img.data = ring_image * S_r.unit
 
         # Apply position angle rotation if needed (preserve units)
         if position_angle != 90:
